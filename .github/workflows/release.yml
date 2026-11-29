@@ -47,6 +47,9 @@ jobs:
     needs: version
     if: needs.version.outputs.created == 'true'
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] -- portable local reuse
+    with:
+      # Exactly the commit the tag points at; the build job checks that too.
+      ref: ${{ github.sha }}
     permissions:
       contents: read
   build:
