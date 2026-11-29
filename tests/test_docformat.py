@@ -120,3 +120,26 @@ def test_bad_markdown_targets_and_input_are_usage_errors() -> None:
         docformat.MarkdownHook("x").before(op("create_issue"), {"body": {"fields": []}})
     with pytest.raises(ValidationError, match="cannot convert the Markdown"):
         docformat.MarkdownHook("```adf\n{not json\n```\n").before(op("add_comment"), {"body": {}})
+
+
+def test_doc_shaped_json_that_is_not_adf_is_left_alone() -> None:
+    prop = {"value": {"type": "doc", "version": 1, "content": ["text"]}}
+    assert docformat.MarkdownHook().after(op("get_issue_property"), prop) == prop
+
+
+def test_worklogs_added_through_an_issue_update_get_adf_comments() -> None:
+    body = {"update": {"worklog": [{"add": {"timeSpent": "1m", "comment": "**hi**"}}]}}
+    sent = docformat.MarkdownHook().before(op("edit_issue"), {"body": body})["body"]
+    assert sent["update"]["worklog"][0]["add"]["comment"] == DOC
+
+
+def test_piped_markdown_is_read_as_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import sys
+
+    stdin = io.TextIOWrapper(io.BytesIO("caf\u00e9 \u2713".encode()), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert docformat._read("@-") == "caf\u00e9 \u2713"
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"\xff\xfe"), encoding="cp1252"))
+    with pytest.raises(ValidationError, match="not UTF-8"):
+        docformat._read("@-")

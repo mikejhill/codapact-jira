@@ -64,7 +64,10 @@ def to_wire(value: Any, path: tuple[str, ...]) -> Any:
 def from_wire(value: Any) -> Any:
     """Convert every ADF document in ``value`` to Markdown, recursively."""
     if is_adf(value):
-        return to_markdown(value, PROFILE)
+        try:
+            return to_markdown(value, PROFILE)
+        except AdfluxError:
+            return value  # doc-shaped JSON that is not ADF (an entity property, say)
     if isinstance(value, dict):
         return {k: from_wire(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -90,6 +93,7 @@ ISSUE_PATHS: tuple[tuple[str, ...], ...] = (
     ("update", "description", "*", "set"),
     ("update", "environment", "*", "set"),
     ("update", "comment", "*", "add", "body"),
+    ("update", "worklog", "*", "add", "comment"),
 )
 RICH_TEXT: dict[str, tuple[tuple[str, ...], ...]] = {
     "create_issue": ISSUE_PATHS,
@@ -210,7 +214,10 @@ def _read(value: str | None) -> str | None:
     if value == "@-":
         import sys
 
-        return sys.stdin.read()
+        try:  # UTF-8 like @file, whatever the console's code page
+            return sys.stdin.buffer.read().decode("utf-8")
+        except UnicodeError as error:
+            raise usage(f"stdin is not UTF-8: {error}") from None
     if value.startswith("@"):
         from pathlib import Path
 

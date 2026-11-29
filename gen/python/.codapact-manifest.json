@@ -5,7 +5,7 @@
     "pyproject.toml": "91adb8a0f2d185386ca5a1a1fdd8655a777bb6be83204fcdabdfa14216d6502b",
     "src/codapact_jira/__init__.py": "9da49f9f123deee161c300b88f2be8e9219f96467e08d259780e0edaa0f764a2",
     "src/codapact_jira/__main__.py": "c66f72e21443a96f151e35aebc1c0711090aaf3eff12540bb4e3f67c2f06bc1c",
-    "src/codapact_jira/_docformat.py": "bd2e1f8d7c6766eb849e43c5ee6cebd5b47da2ad1ad2da3fccffee01c800b38a",
+    "src/codapact_jira/_docformat.py": "47d0945780836fab7aa6c3968de777a7953f5ff4ccbe2db00b41a8879559643d",
     "src/codapact_jira/_model.json": "402f93ba139688c1125b845cefe57dda61e7467f82cca42e21f99c4d448c5af0",
     "src/codapact_jira/cli.py": "e0af58e3c206ea805b3e719b266dba315df4d5f0b981e57248495b7e38d7b40a",
     "src/codapact_jira/client.py": "e55519144f27e0fbf4248fbe58f3132ba60d60df72297a409eadaec1d9abcecb",
@@ -15,7 +15,7 @@
     "tests/e2e.json": "0f4499bf14d12b7a1beaf0f16ce0d9046a9bc00b0acb8c193635daa9d5585cd1",
     "tests/test_e2e.py": "57140e281918be7a27eb4db8c7f84029134ca09501cdcbca23d7fa46ae2448f5"
   },
-  "generated_at": "2026-11-29T04:06:43Z",
+  "generated_at": "2026-11-29T04:14:48Z",
   "generator": "codapact/0.19.0",
   "source": {
     "location": "openapi.json",

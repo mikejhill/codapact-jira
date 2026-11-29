@@ -9,10 +9,11 @@ credential prompt is the CLI's own, in this terminal or in its browser window.
         [--version X.Y.Z] [--only 1,4,5] [--issue-type Task] [--keep-profiles]
 
 Writes to the project: creates two issues (pagination needs two), comments, logs work,
-attaches a file, transitions one, then deletes both. Logs in to its own profiles
-(verify-token, verify-session) and logs out of the ones this run logged in to, unless
---keep-profiles. Jira credentials in the environment (JIRA_*) are ignored, so each
-check uses the profile it names.
+attaches a file, transitions one, then deletes both, each with the profile that created
+it. Signs in to fresh profiles (verify-token-<time>, verify-session-<time>) and logs out
+of them at the end unless --keep-profiles; a profile given with --token-profile or
+--session-profile is used but never logged out. Jira settings in the environment
+(JIRA_*) are ignored, and saved secrets go only to the OS keyring.
 
 The checks (numbers match the verification list):
 
@@ -30,8 +31,9 @@ The checks (numbers match the verification list):
 7. Release path: the version is on PyPI and uvx runs it.
 
 The report (command names, exit codes and HTTP statuses only: no secrets, no error text,
-no issue content) goes to .live/verify-<time>.md. Exit 0 only if every selected check
-passed; 1 if one failed; 130 if interrupted.
+no issue content) goes to .live/verify-<time>.md. Exit 0 if every selected check passed;
+1 if one failed; 3 if none failed but one could not show its behaviour (a session reused
+rather than renewed, issues not yet searchable); 130 if interrupted.
 """
 
 from __future__ import annotations
@@ -53,8 +55,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 REPORT_DIR = ROOT / ".live"
 DIST = "codapact-jira"
-TOKEN = "verify-token"
-SESSION = "verify-session"
+STAMP = time.strftime("%Y%m%d%H%M%S")
 CHECKS = range(1, 8)
 TIMEOUT = 300
 
@@ -98,12 +99,16 @@ class Check:
     failed: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     skipped: str = ""
+    unproven: list[str] = field(default_factory=list)
+    """What ran but could not show the behaviour (a live session reused, not renewed)."""
 
     @property
     def outcome(self) -> str:
         if self.skipped:
             return "skipped"
-        return "FAIL" if self.failed or not self.passed else "pass"
+        if self.failed or not (self.passed or self.unproven):
+            return "FAIL"
+        return "not shown" if self.unproven else "pass"
 
 
 class Failure(Exception):
@@ -139,14 +144,24 @@ class Run:
     issues: dict[str, str] = field(default_factory=dict)
     """Each issue this run created, with the profile that created it (for deletion)."""
     logged_in: set[str] = field(default_factory=set)
+    token: str = f"verify-token-{STAMP}"
+    session: str = f"verify-session-{STAMP}"
+    owned: set[str] = field(default_factory=set)
+    """Profile names this run made up (fresh, so logging out removes nothing older)."""
     interrupted: bool = False
 
+    def signed_in(self) -> str:
+        """The profile to write with: one this run signed in to, else the token profile."""
+        return next(
+            (p for p in (self.token, self.session) if p in self.logged_in), self.token
+        )
+
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        """This process's environment without Jira credentials, plus ``extra``."""
+        """No Jira settings from this environment; saved secrets go to the OS keyring only."""
         clean = {
             k: v for k, v in os.environ.items() if not k.upper().startswith("JIRA_")
         }
-        return {**clean, **(extra or {})}
+        return {**clean, "JIRA_CREDENTIAL_STORE": "keyring", **(extra or {})}
 
     def command(self, args: Sequence[str], profile: str) -> list[str]:
         base = [*self.cli, "--base-url", self.site, "--error-format", "json"]
@@ -265,18 +280,18 @@ def check_token(run: Run, check: Check) -> None:
         " so the checks that follow can use it without asking; it is removed at the end."
     )
     code = run.interactive(
-        "auth", "login", "--scheme", "basic", "--save-secret", profile=TOKEN
+        "auth", "login", "--scheme", "basic", "--save-secret", profile=run.token
     )
     if not expect(
         check, "auth login --scheme basic --save-secret", code == 0, f"exit {code}"
     ):
         return
-    run.logged_in.add(TOKEN)
-    done = run.call("doctor", profile=TOKEN)
+    run.logged_in.add(run.token)
+    done = run.call("doctor", profile=run.token)
     expect(check, "doctor exits 0", done.code == 0, done)
-    me = run.json("myself", "get-current-user", profile=TOKEN)
+    me = run.json("myself", "get-current-user", profile=run.token)
     expect(check, "read: myself", bool(pick(me, "accountId", "account_id")))
-    create_issues(run, check, TOKEN)
+    create_issues(run, check, run.token)
     expect(check, "write: create issues", len(run.issues) == 2, len(run.issues))
 
 
@@ -285,36 +300,39 @@ def check_window(run: Run, check: Check) -> None:
         "A browser window opens. The CLI fills in your email; type your password and"
         " approve any second factor in the window. It closes by itself once you are in."
     )
-    code = run.interactive("auth", "login", "--scheme", "session", profile=SESSION)
+    code = run.interactive("auth", "login", "--scheme", "session", profile=run.session)
     if not expect(
         check, "auth login --scheme session (window)", code == 0, f"exit {code}"
     ):
         return
-    run.logged_in.add(SESSION)
-    done = run.call("doctor", profile=SESSION)
+    run.logged_in.add(run.session)
+    done = run.call("doctor", profile=run.session)
     expect(check, "doctor exits 0", done.code == 0, done)
-    me = run.json("myself", "get-current-user", profile=SESSION)
+    me = run.json("myself", "get-current-user", profile=run.session)
     expect(check, "read with the session", bool(pick(me, "accountId", "account_id")))
 
 
 def check_renewal(run: Run, check: Check) -> None:
     # no terminal input: a password prompt would fail, so success means none was needed
-    renewed = run.json("auth", "renew", "--scheme", "session", profile=SESSION)
+    renewed = run.json("auth", "renew", "--scheme", "session", profile=run.session)
     outcome = str(pick(renewed, "renewal") or "")
-    ok = outcome in {"renewed", "unchanged"}
-    expect(check, "auth renew without a window or input", ok, outcome)
     if outcome == "unchanged":
+        check.unproven.append("auth renew reused the live session: renewal not shown")
+        print("  ...  auth renew reused the live session: renewal not shown")
         note(
             check,
-            "the site session was still live, so this shows reuse, not a renewal. For a "
-            "real renewal, run with --keep-profiles (so cleanup keeps the session), then "
-            "run --only 2 --keep-profiles again once the site session has expired",
+            "for a real renewal, run with --keep-profiles (cleanup then keeps the session), "
+            "then --only 2 --session-profile <that profile> once the site session expired",
         )
-    rows = run.json("auth", "status", profile=SESSION)
+    else:
+        expect(
+            check, "auth renew without a window or input", outcome == "renewed", outcome
+        )
+    rows = run.json("auth", "status", profile=run.session)
     session = [r for r in rows or [] if pick(r, "scheme") == "session"]
     no_password = bool(session) and all("renewal" not in r for r in session)
     expect(check, "no saved password (the person types it)", no_password)
-    done = run.call("myself", "get-current-user", profile=SESSION)
+    done = run.call("myself", "get-current-user", profile=run.session)
     expect(check, "read after renewal", done.code == 0, done)
 
 
@@ -343,17 +361,29 @@ def create_issues(run: Run, check: Check, profile: str) -> None:
                 raise Failure("issues create returned no key")
             run.issues[key] = profile
     note(check, f"created {', '.join(run.issues)}")
-    wait_until_searchable(run, profile)
 
 
-def wait_until_searchable(run: Run, profile: str) -> None:
-    """Jira indexes new issues for JQL a little later: wait (bounded) for all of them."""
+def searchable(run: Run, profile: str) -> bool:
+    """Whether search (the endpoint under test) sees every new issue; Jira indexes later."""
     jql = f"key in ({', '.join(run.issues)})"
-    for _ in range(15):
-        found = run.json("issue-search", "count-issues", "--jql", jql, profile=profile)
-        if pick(found, "count") == len(run.issues):
-            return
-        time.sleep(2)
+    args = (
+        "issue-search",
+        "search-issues",
+        "--jql",
+        jql,
+        "--fields",
+        "key",
+        "--max-results",
+        "10",
+    )
+    for _ in range(20):
+        found = run.json(*args, profile=profile)
+        if {str(pick(i, "key")) for i in pick(found, "issues") or []} >= set(
+            run.issues
+        ):
+            return True
+        time.sleep(3)
+    return False
 
 
 def compare_adf(run: Run, stored: Any) -> dict[str, Any]:
@@ -437,10 +467,7 @@ def check_markdown(run: Run, check: Check, profile: str) -> None:
         )
 
 
-def check_smoke(run: Run, check: Check, profile: str) -> None:
-    if len(run.issues) < 2:
-        create_issues(run, check, profile)
-    issue = next(iter(run.issues))
+def check_paging(run: Run, check: Check, profile: str) -> None:
     jql = f"key in ({', '.join(run.issues)}) ORDER BY key"
     page = [
         "issue-search",
@@ -456,15 +483,20 @@ def check_smoke(run: Run, check: Check, profile: str) -> None:
     token = pick(first, "nextPageToken", "next_page_token")
     if expect(check, "JQL page 1 of 2 has a next-page token", bool(token)):
         second = run.json(*page, "--next-page-token", str(token), profile=profile)
-        keys = [
-            pick(i, "key")
-            for i in (pick(first, "issues") or []) + (pick(second, "issues") or [])
-        ]
-        expect(
-            check,
-            "JQL page 2 is the other issue",
-            sorted(map(str, keys)) == sorted(run.issues),
-        )
+        items = (pick(first, "issues") or []) + (pick(second, "issues") or [])
+        keys = sorted(str(pick(i, "key")) for i in items)
+        expect(check, "JQL page 2 is the other issue", keys == sorted(run.issues))
+
+
+def check_smoke(run: Run, check: Check, profile: str) -> None:
+    if len(run.issues) < 2:
+        create_issues(run, check, profile)
+    issue = next(iter(run.issues))
+    if searchable(run, profile):
+        check_paging(run, check, profile)
+    else:
+        check.unproven.append("JQL paging: Jira did not index both issues within 60 s")
+        print("  ...  Jira did not index both issues within 60 s: paging not shown")
     moves = run.json(
         "issues", "list-transitions", "--issue-id-or-key", issue, profile=profile
     )
@@ -555,7 +587,7 @@ def check_skill(run: Run, check: Check) -> None:
         "describe --brief has start, auth, exit_codes",
         {"start", "auth", "exit_codes"} <= keys,
     )
-    profile = next((p for p in (TOKEN, SESSION) if p in run.logged_in), "")
+    profile = next((p for p in (run.token, run.session) if p in run.logged_in), "")
     done = run.call("doctor", profile=profile)
     expect(
         check, f"doctor exits 0 ({profile or 'default profile'})", done.code == 0, done
@@ -575,7 +607,9 @@ def cleanup(run: Run, keep: bool) -> Check:
             check, f"delete {issue}", done.code == 0, "" if done.code == 0 else done
         ):
             del run.issues[issue]
-    profiles = [p for p in (TOKEN, SESSION) if p in run.logged_in]
+    profiles = sorted(
+        run.logged_in & run.owned
+    )  # never a profile this run did not make
     if not keep:
         for profile in profiles:
             try:
@@ -637,6 +671,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="Task",
         help="a type the project can create (default Task)",
     )
+    parser.add_argument(
+        "--token-profile",
+        help="reuse a saved token profile (never logged out by this run)",
+    )
+    parser.add_argument(
+        "--session-profile",
+        help="reuse a saved session profile, e.g. for a later --only 2",
+    )
     parser.add_argument("--keep-profiles", action="store_true")
     args = parser.parse_args(argv)
     for tool in ("uv", "uvx"):
@@ -653,6 +695,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     spec = f"{DIST}=={version}"
     run = Run(["uvx", "--from", spec, DIST], spec, args.site, args.project)
     run.issue_type = args.issue_type
+    run.owned = {
+        name
+        for name, given in (
+            (run.token, args.token_profile),
+            (run.session, args.session_profile),
+        )
+        if not given
+    }
+    run.token = args.token_profile or run.token
+    run.session = args.session_profile or run.session
     # refresh the cached copy once, as the skill does; later calls reuse it
     subprocess.run(
         ["uvx", "--refresh-package", DIST, "--from", spec, DIST, "--version"],
@@ -663,8 +715,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         (1, "API token", lambda c: check_token(run, c)),
         (3, "Window sign-in on the release build", lambda c: check_window(run, c)),
         (2, "Renewal without a password", lambda c: check_renewal(run, c)),
-        (4, "Markdown on the live site", lambda c: check_markdown(run, c, TOKEN)),
-        (5, "Command smoke", lambda c: check_smoke(run, c, TOKEN)),
+        (
+            4,
+            "Markdown on the live site",
+            lambda c: check_markdown(run, c, run.signed_in()),
+        ),
+        (5, "Command smoke", lambda c: check_smoke(run, c, run.signed_in())),
         (6, "Agent skill, describe, doctor", lambda c: check_skill(run, c)),
     ]
     try:
@@ -677,6 +733,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 step(check)
             except Failure as problem:
                 expect(check, "stopped", False, str(problem))
+            except Exception as error:  # noqa: BLE001 - recorded by type only, run goes on
+                expect(
+                    check, "stopped by an unexpected error", False, type(error).__name__
+                )
     except KeyboardInterrupt:
         run.interrupted = True
         print("\nstopped by you")
@@ -692,7 +752,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"\nreport: {path}")
     if run.interrupted:
         return 130
-    return 0 if all(c.outcome != "FAIL" for c in run.checks.values()) else 1
+    outcomes = {c.outcome for c in run.checks.values()}
+    return 1 if "FAIL" in outcomes else 3 if "not shown" in outcomes else 0
 
 
 if __name__ == "__main__":
