@@ -16,6 +16,7 @@ shape:
 cli:
   env_prefix: JIRA
   extensions: ["codapact_jira._docformat:extension"]
+  skill: {path: skills/codapact-jira}
   auth:
     basic:
       check: getCurrentUser
@@ -32,6 +33,9 @@ cli:
         cookies: [tenant.session.token]
         headers: {X-Atlassian-Token: no-check}
         signin_hosts: ["id.atlassian.com", "*.okta.com"]
+        # Atlassian's sign-in edge refuses passwords typed by automation (see README), so
+        # the person always types it in the window; renewal reuses the session headlessly.
+        password_entry: person
 readme:
   name: Jira Cloud
   docs: https://developer.atlassian.com/cloud/jira/platform/rest/v3/
@@ -53,13 +57,21 @@ readme:
     - title: Sign-in
       body: |
         Set `--base-url` (or `JIRA_BASE_URL`) to your site, for example
-        `https://your-site.atlassian.net`. An API token is preferred: `codapact-jira auth login
-        --scheme basic` with your Atlassian email and a token from
-        https://id.atlassian.com/manage-profile/security/api-tokens. Where API tokens are
-        disabled, `codapact-jira auth login --scheme session` opens a browser window for
-        single sign-on, saves the session cookies in your keyring, and renews them without a
-        window until your identity provider asks for you again. Browser sign-in needs Chrome,
-        Edge or `playwright install chromium`.
+        `https://your-site.atlassian.net`. Two ways to sign in:
+
+        - **API token (preferred):** `codapact-jira auth login --scheme basic` with your
+          Atlassian email and a token from
+          https://id.atlassian.com/manage-profile/security/api-tokens.
+        - **Browser sign-in, where API tokens are disabled:** `codapact-jira auth login
+          --scheme session` opens a window. The CLI fills in your email; you type your
+          password and any second factor yourself. The session cookies go to your keyring
+          and are renewed without a window until your identity provider asks for you again.
+          Browser sign-in needs Chrome, Edge or `playwright install chromium`.
+
+        **Known limitation:** the CLI never types your Atlassian password. Atlassian's
+        sign-in edge rejects a password typed by browser automation as a bot, even with the
+        right password, so a saved password cannot renew a session. When the session ends,
+        run `auth login --scheme session` again, or use an API token.
 targets:
   - {name: python, output: gen/python, options: {package: codapact_jira, distribution: codapact-jira, include: {_docformat.py: handlers/docformat.py}}}
   - {name: python-cli, output: gen/python}
