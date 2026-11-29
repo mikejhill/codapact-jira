@@ -96,7 +96,7 @@ keyring = [
 
 [[package]]
 name = "codapact-jira"
-version = "0.0.0"
+version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "adflux" },
