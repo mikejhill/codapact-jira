@@ -6,7 +6,7 @@ or password, approving a second factor). It never reads, stores or types a secre
 credential prompt is the CLI's own, in this terminal or in its browser window.
 
     python scripts/live_verify.py --site https://<team>.atlassian.net --project SAM1 \
-        [--version X.Y.Z] [--only 1,4,5] [--keep-profiles]
+        [--version X.Y.Z] [--only 1,4,5] [--issue-type Task] [--keep-profiles]
 
 Writes to the project: creates two issues (pagination needs two), comments, logs work,
 attaches a file, transitions one, then deletes both. Logs in to its own profiles
@@ -17,9 +17,10 @@ check uses the profile it names.
 The checks (numbers match the verification list):
 
 1. API token: auth login --scheme basic --save-secret, doctor, read, write.
-2. Renewal without a password: auth renew with no terminal input. Right after a window
-   sign-in the session is still live, so this shows reuse; run ``--only 2
-   --keep-profiles`` again once the site session has expired to see a real renewal.
+2. Renewal without a password: auth renew --scheme session with no terminal input.
+   Right after a window sign-in the session is still live, so this shows reuse. For a
+   real renewal, run with --keep-profiles (cleanup then keeps the session), and run
+   ``--only 2 --keep-profiles`` again once the site session has expired.
 3. Window sign-in on the release build: auth login --scheme session, doctor.
 4. Markdown on the live site: Markdown in, stored ADF equals what the release's adflux
    writes, Markdown back.
@@ -134,7 +135,9 @@ class Run:
     site: str
     project: str
     checks: dict[int, Check] = field(default_factory=dict)
-    issues: list[str] = field(default_factory=list)
+    issue_type: str = "Task"
+    issues: dict[str, str] = field(default_factory=dict)
+    """Each issue this run created, with the profile that created it (for deletion)."""
     logged_in: set[str] = field(default_factory=set)
     interrupted: bool = False
 
@@ -296,26 +299,21 @@ def check_window(run: Run, check: Check) -> None:
 
 def check_renewal(run: Run, check: Check) -> None:
     # no terminal input: a password prompt would fail, so success means none was needed
-    renewed = run.json("auth", "renew", profile=SESSION)
+    renewed = run.json("auth", "renew", "--scheme", "session", profile=SESSION)
     outcome = str(pick(renewed, "renewal") or "")
-    expect(
-        check,
-        "auth renew without a window or input",
-        outcome in {"renewed", "unchanged"},
-        outcome,
-    )
+    ok = outcome in {"renewed", "unchanged"}
+    expect(check, "auth renew without a window or input", ok, outcome)
     if outcome == "unchanged":
         note(
             check,
-            "the site session was still live, so this shows reuse, not a renewal: run "
-            "--only 2 --keep-profiles again after it expires",
+            "the site session was still live, so this shows reuse, not a renewal. For a "
+            "real renewal, run with --keep-profiles (so cleanup keeps the session), then "
+            "run --only 2 --keep-profiles again once the site session has expired",
         )
-    status = json.dumps(run.json("auth", "status", profile=SESSION))
-    expect(
-        check,
-        "no saved password (the person types it)",
-        "no window needed" not in status,
-    )
+    rows = run.json("auth", "status", profile=SESSION)
+    session = [r for r in rows or [] if pick(r, "scheme") == "session"]
+    no_password = bool(session) and all("renewal" not in r for r in session)
+    expect(check, "no saved password (the person types it)", no_password)
     done = run.call("myself", "get-current-user", profile=SESSION)
     expect(check, "read after renewal", done.code == 0, done)
 
@@ -328,7 +326,7 @@ def create_issues(run: Run, check: Check, profile: str) -> None:
         while len(run.issues) < 2:
             fields = {
                 "project": {"key": run.project},
-                "issuetype": {"name": "Task"},
+                "issuetype": {"name": run.issue_type},
                 "summary": f"codapact-jira live verify {time.strftime('%Y-%m-%d %H:%M')}",
             }
             made = run.json(
@@ -343,8 +341,19 @@ def create_issues(run: Run, check: Check, profile: str) -> None:
             key = str(pick(made, "key") or "")
             if not key:
                 raise Failure("issues create returned no key")
-            run.issues.append(key)
+            run.issues[key] = profile
     note(check, f"created {', '.join(run.issues)}")
+    wait_until_searchable(run, profile)
+
+
+def wait_until_searchable(run: Run, profile: str) -> None:
+    """Jira indexes new issues for JQL a little later: wait (bounded) for all of them."""
+    jql = f"key in ({', '.join(run.issues)})"
+    for _ in range(15):
+        found = run.json("issue-search", "count-issues", "--jql", jql, profile=profile)
+        if pick(found, "count") == len(run.issues):
+            return
+        time.sleep(2)
 
 
 def compare_adf(run: Run, stored: Any) -> dict[str, Any]:
@@ -392,7 +401,7 @@ def check_markdown(run: Run, check: Check, profile: str) -> None:
         return
     if not run.issues:
         create_issues(run, check, profile)
-    issue = run.issues[0]
+    issue = next(iter(run.issues))
     stored = run.json(
         "issues",
         "get",
@@ -431,7 +440,7 @@ def check_markdown(run: Run, check: Check, profile: str) -> None:
 def check_smoke(run: Run, check: Check, profile: str) -> None:
     if len(run.issues) < 2:
         create_issues(run, check, profile)
-    issue = run.issues[0]
+    issue = next(iter(run.issues))
     jql = f"key in ({', '.join(run.issues)}) ORDER BY key"
     page = [
         "issue-search",
@@ -479,6 +488,8 @@ def check_smoke(run: Run, check: Check, profile: str) -> None:
         issue,
         "--time-spent-seconds",
         "60",
+        "--started",
+        time.strftime("%Y-%m-%dT%H:%M:%S.000%z"),
         profile=profile,
     )
     expect(check, "add a worklog", done.code == 0, done)
@@ -544,7 +555,7 @@ def check_skill(run: Run, check: Check) -> None:
         "describe --brief has start, auth, exit_codes",
         {"start", "auth", "exit_codes"} <= keys,
     )
-    profile = TOKEN if TOKEN in run.logged_in else ""
+    profile = next((p for p in (TOKEN, SESSION) if p in run.logged_in), "")
     done = run.call("doctor", profile=profile)
     expect(
         check, f"doctor exits 0 ({profile or 'default profile'})", done.code == 0, done
@@ -553,26 +564,18 @@ def check_skill(run: Run, check: Check) -> None:
 
 def cleanup(run: Run, keep: bool) -> Check:
     check = Check(0, "Cleanup")
+    for issue, profile in list(run.issues.items()):
+        args = ("issues", "delete", "--issue-id-or-key", issue, "--yes")
+        try:
+            done = run.call(*args, profile=profile)
+        except Failure as problem:
+            expect(check, f"delete {issue} (delete it by hand)", False, str(problem))
+            continue
+        if expect(
+            check, f"delete {issue}", done.code == 0, "" if done.code == 0 else done
+        ):
+            del run.issues[issue]
     profiles = [p for p in (TOKEN, SESSION) if p in run.logged_in]
-    for issue in list(run.issues):
-        for profile in profiles or [""]:
-            try:
-                done = run.call(
-                    "issues",
-                    "delete",
-                    "--issue-id-or-key",
-                    issue,
-                    "--yes",
-                    profile=profile,
-                )
-            except Failure:
-                continue
-            if done.code == 0:
-                expect(check, f"deleted {issue}", True)
-                run.issues.remove(issue)
-                break
-    for issue in run.issues:
-        expect(check, f"delete {issue} (delete it by hand)", False)
     if not keep:
         for profile in profiles:
             try:
@@ -629,6 +632,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--only", type=checks_arg, default=set(CHECKS), help="check numbers, e.g. 1,4,5"
     )
+    parser.add_argument(
+        "--issue-type",
+        default="Task",
+        help="a type the project can create (default Task)",
+    )
     parser.add_argument("--keep-profiles", action="store_true")
     args = parser.parse_args(argv)
     for tool in ("uv", "uvx"):
@@ -637,11 +645,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
     try:
         version = args.version or latest_version()
-    except Failure as problem:
-        print(problem, file=sys.stderr)
+    except Failure as problem:  # the release path failed: say so in a report too
+        run = Run([], DIST, args.site, args.project)
+        run.checks[7] = Check(7, "Release path", failed=[f"latest release: {problem}"])
+        print(f"\nreport: {report(run, 'latest')}")
         return 1
     spec = f"{DIST}=={version}"
     run = Run(["uvx", "--from", spec, DIST], spec, args.site, args.project)
+    run.issue_type = args.issue_type
     # refresh the cached copy once, as the skill does; later calls reuse it
     subprocess.run(
         ["uvx", "--refresh-package", DIST, "--from", spec, DIST, "--version"],

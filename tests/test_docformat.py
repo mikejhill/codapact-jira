@@ -105,3 +105,18 @@ def test_markdown_input_errors_are_usage_errors(capsys: pytest.CaptureFixture[st
             code = stop.code
         assert code == 2, argv
         assert '"usage"' in capsys.readouterr().err
+
+
+def test_bulk_create_also_matches_the_wire_field_name() -> None:
+    bulk = {"body": {"issueUpdates": [{"fields": {"description": "**hi**"}}]}}
+    sent = docformat.MarkdownHook().before(op("create_issues"), bulk)["body"]
+    assert sent["issueUpdates"][0]["fields"]["description"] == DOC
+
+
+def test_bad_markdown_targets_and_input_are_usage_errors() -> None:
+    with pytest.raises(ValidationError, match="--fields to be a JSON object"):
+        docformat.MarkdownHook("x").before(op("create_issue"), {"body": {"fields": 1}})
+    with pytest.raises(ValidationError, match="--fields to be a JSON object"):
+        docformat.MarkdownHook("x").before(op("create_issue"), {"body": {"fields": []}})
+    with pytest.raises(ValidationError, match="cannot convert the Markdown"):
+        docformat.MarkdownHook("```adf\n{not json\n```\n").before(op("add_comment"), {"body": {}})

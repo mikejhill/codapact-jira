@@ -20,11 +20,20 @@ import argparse
 import os
 from typing import Any
 
-from adflux import to_adf, to_markdown
+from adflux import AdfluxError, to_markdown
+from adflux import to_adf as _to_adf
 from codapact.runtime.errors import ValidationError
 
 PROFILE = "jira"
 CHOICES = ("markdown", "adf")
+
+
+def to_adf(markdown: str, profile: str) -> dict[str, Any]:
+    """Markdown to ADF; Markdown adflux cannot read is a usage error, not a crash."""
+    try:
+        return _to_adf(markdown, profile)
+    except AdfluxError as error:
+        raise usage(f"cannot convert the Markdown: {error}") from None
 
 
 def is_adf(value: Any) -> bool:
@@ -86,7 +95,10 @@ RICH_TEXT: dict[str, tuple[tuple[str, ...], ...]] = {
     "create_issue": ISSUE_PATHS,
     "edit_issue": ISSUE_PATHS,
     "do_transition": ISSUE_PATHS,
-    "create_issues": tuple(("issue_updates", "*", *path) for path in ISSUE_PATHS),
+    # the Python field name or Jira's own: the hook runs before the body is encoded
+    "create_issues": tuple(
+        (name, "*", *path) for name in ("issue_updates", "issueUpdates") for path in ISSUE_PATHS
+    ),
     "add_comment": (("body",),),
     "update_comment": (("body",),),
     "add_worklog": (("comment",),),
@@ -116,11 +128,17 @@ class MarkdownHook:
 
     def before(self, operation: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         if self.markdown is not None:
-            request = dict(arguments.get("body") or {})
             path = _slot(operation)
+            body = arguments.get("body")
+            if body is not None and not isinstance(body, dict):
+                raise usage("needs a JSON object body")
+            request = dict(body or {})
             target = request
             for key in path[:-1]:
-                target[key] = dict(target.get(key) or {})
+                inner = target.get(key)
+                if inner is not None and not isinstance(inner, dict):
+                    raise usage(f"needs --{key.replace('_', '-')} to be a JSON object")
+                target[key] = dict(inner or {})
                 target = target[key]
             target[path[-1]] = self.markdown
             arguments = {**arguments, "body": request}
