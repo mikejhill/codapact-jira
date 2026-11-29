@@ -1443,7 +1443,7 @@ class _IssueAttachmentsResource:
         """
         return cast('_t.AttachmentArchiveImpl', self._runtime.call('expand_attachment_for_machines', call_args({'id': id})))
 
-    def add_attachment(self, *, issue_id_or_key: str, body: builtins.list[str | bytes | PathLike[str]]) -> builtins.list[_t.Attachment]:
+    def add_attachment(self, *, issue_id_or_key: str, body: builtins.list[str | bytes | PathLike[str]], x_atlassian_token: str | Unset = UNSET) -> builtins.list[_t.Attachment]:
         """
         Add attachment
 
@@ -1597,7 +1597,7 @@ class _IssueAttachmentsResource:
          *  *Browse Projects* and *Create attachments* [ project permission](https://confluence.atlassian.com/x/yodKLg) for the project that the issue is in.
          *  If [issue-level security](https://confluence.atlassian.com/x/J4lKLg) is configured, issue-level security permission to view the issue.
         """
-        return cast('builtins.list[_t.Attachment]', self._runtime.call('add_attachment', call_args({'issue_id_or_key': issue_id_or_key, 'body': body})))
+        return cast('builtins.list[_t.Attachment]', self._runtime.call('add_attachment', call_args({'issue_id_or_key': issue_id_or_key, 'body': body, 'x_atlassian_token': x_atlassian_token})))
 
 class _IssueBulkOperationsResource:
     """Operations under ``issue_bulk_operations``."""

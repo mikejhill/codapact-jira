@@ -6,23 +6,31 @@ or password, approving a second factor). It never reads, stores or types a secre
 credential prompt is the CLI's own, in this terminal or in its browser window.
 
     python scripts/live_verify.py --site https://<team>.atlassian.net --project SAM1 \
-        [--version X.Y.Z] [--only 1,4,5]
+        [--version X.Y.Z] [--only 1,4,5] [--keep-profiles]
 
-Writes to a project: creates one issue, comments, logs work, attaches a file, transitions
-it, then deletes the issue. Uses its own saved-login profiles (verify-token,
-verify-session) and removes them at the end unless --keep-profiles.
+Writes to the project: creates two issues (pagination needs two), comments, logs work,
+attaches a file, transitions one, then deletes both. Logs in to its own profiles
+(verify-token, verify-session) and logs out of the ones this run logged in to, unless
+--keep-profiles. Jira credentials in the environment (JIRA_*) are ignored, so each
+check uses the profile it names.
 
 The checks (numbers match the verification list):
 
-1. API token: auth login --scheme basic, doctor, read, write.
-2. Renewal without a password: auth renew with no terminal input and no saved password.
+1. API token: auth login --scheme basic --save-secret, doctor, read, write.
+2. Renewal without a password: auth renew with no terminal input. Right after a window
+   sign-in the session is still live, so this shows reuse; run ``--only 2
+   --keep-profiles`` again once the site session has expired to see a real renewal.
 3. Window sign-in on the release build: auth login --scheme session, doctor.
-4. Markdown on the live site: rich Markdown in, stored ADF matches adflux, Markdown back.
-5. Command smoke: JQL pagination, transition, worklog, attachment, 404 and 401 exit codes.
+4. Markdown on the live site: Markdown in, stored ADF equals what the release's adflux
+   writes, Markdown back.
+5. Command smoke: JQL pagination, transition, worklog, comment, attachment, HTTP 404 and
+   401 with their exit codes.
 6. Agent skill: skill install into a scratch directory, describe, doctor.
 7. Release path: the version is on PyPI and uvx runs it.
 
-The report (no secrets, no issue content) goes to .live/verify-<time>.md.
+The report (command names, exit codes and HTTP statuses only: no secrets, no error text,
+no issue content) goes to .live/verify-<time>.md. Exit 0 only if every selected check
+passed; 1 if one failed; 130 if interrupted.
 """
 
 from __future__ import annotations
@@ -46,6 +54,8 @@ REPORT_DIR = ROOT / ".live"
 DIST = "codapact-jira"
 TOKEN = "verify-token"
 SESSION = "verify-session"
+CHECKS = range(1, 8)
+TIMEOUT = 300
 
 MARKDOWN = """\
 Live check from `scripts/live_verify.py`.
@@ -67,6 +77,17 @@ print("hello")
 Emoji :tick: and :smile:, a link to [Atlassian](https://www.atlassian.com).
 """
 
+# what the release's own adflux writes for MARKDOWN, and whether Jira's copy equals it
+COMPARE = """
+import json, sys
+from importlib.metadata import version
+import adflux
+md, stored = json.load(sys.stdin)
+wanted = adflux.to_adf(md, "jira")
+same = stored is not None and adflux.canonical(stored) == adflux.canonical(wanted)
+print(json.dumps({"same": same, "version": version("adflux")}))
+"""
+
 
 @dataclass
 class Check:
@@ -74,6 +95,7 @@ class Check:
     title: str
     passed: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     skipped: str = ""
 
     @property
@@ -83,220 +105,335 @@ class Check:
         return "FAIL" if self.failed or not self.passed else "pass"
 
 
+class Failure(Exception):
+    """A check cannot go on; the message is safe for the report."""
+
+
+@dataclass
+class Result:
+    """What the report may keep of one CLI call: never its output text."""
+
+    code: int
+    stdout: str = ""
+    status: int | None = None
+    kind: str = ""
+
+    def __str__(self) -> str:
+        parts = [f"exit {self.code}"]
+        if self.status is not None:
+            parts.append(f"HTTP {self.status}")
+        if self.kind:
+            parts.append(self.kind)
+        return ", ".join(parts)
+
+
 @dataclass
 class Run:
     cli: list[str]
+    spec: str
     site: str
     project: str
     checks: dict[int, Check] = field(default_factory=dict)
-    issue: str = ""
+    issues: list[str] = field(default_factory=list)
+    logged_in: set[str] = field(default_factory=set)
+    interrupted: bool = False
+
+    def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        """This process's environment without Jira credentials, plus ``extra``."""
+        clean = {
+            k: v for k, v in os.environ.items() if not k.upper().startswith("JIRA_")
+        }
+        return {**clean, **(extra or {})}
+
+    def command(self, args: Sequence[str], profile: str) -> list[str]:
+        base = [*self.cli, "--base-url", self.site, "--error-format", "json"]
+        return base + (["--profile", profile] if profile else []) + list(args)
 
     def call(
         self,
         *args: str,
         profile: str = "",
-        interactive: bool = False,
-        stdin: str | None = None,
         env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        """Run the CLI; an interactive call shares this terminal (its own prompts)."""
-        command = [*self.cli, "--base-url", self.site]
-        if profile:
-            command += ["--profile", profile]
-        command += list(args)
-        full_env = {**os.environ, **(env or {})}
-        if interactive:
-            done = subprocess.run(command, env=full_env, check=False)
-            return subprocess.CompletedProcess(command, done.returncode, "", "")
-        return subprocess.run(
-            command,
-            input=stdin if stdin is not None else "",
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=full_env,
-            check=False,
-            timeout=300,
-        )
+    ) -> Result:
+        """Run the CLI with no terminal input; keep only exit code, status and error type."""
+        name = " ".join(a for a in args[:2] if not a.startswith("-"))
+        try:
+            done = subprocess.run(
+                self.command(args, profile),
+                input="",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=self.env(env),
+                check=False,
+                timeout=TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            raise Failure(f"`{name}` took over {TIMEOUT} s") from None
+        result = Result(done.returncode, done.stdout)
+        for line in reversed(done.stderr.splitlines()):
+            try:
+                error = json.loads(line).get("error")
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(error, dict):
+                result.status = error.get("status")
+                result.kind = str(error.get("type") or "")
+                break
+        return result
+
+    def interactive(self, *args: str, profile: str) -> int:
+        """Run the CLI in this terminal, so its own prompts and window reach the person."""
+        command = [*self.cli, "--base-url", self.site, "--profile", profile, *args]
+        return subprocess.run(command, env=self.env(), check=False).returncode
 
     def json(self, *args: str, profile: str) -> Any:
-        done = self.call(*args, "--output", "json", profile=profile)
-        if done.returncode != 0:
-            raise Failure(
-                f"`{' '.join(args[:2])}` exit {done.returncode}: {_first(done.stderr)}"
-            )
-        return json.loads(done.stdout or "null")
+        name = " ".join(a for a in args[:2] if not a.startswith("-"))
+        result = self.call(*args, "--output", "json", profile=profile)
+        if result.code != 0:
+            raise Failure(f"`{name}`: {result}")
+        try:
+            return json.loads(result.stdout or "null")
+        except ValueError:
+            raise Failure(f"`{name}` exited 0 with output that is not JSON") from None
 
 
-class Failure(Exception):
-    pass
+def pick(data: Any, *names: str) -> Any:
+    """The first of ``names`` in ``data`` (the CLI may give wire or Python field names)."""
+    if isinstance(data, dict):
+        for name in names:
+            if name in data:
+                return data[name]
+    return None
 
 
-def _first(text: str) -> str:
-    """The first line of an error, cut short (it may name the site, never a secret)."""
-    line = (text or "").strip().splitlines()
-    return line[0][:200] if line else ""
-
-
-def expect(check: Check, label: str, ok: bool, detail: str = "") -> bool:
-    (check.passed if ok else check.failed).append(
-        label + (f" ({detail})" if detail else "")
-    )
-    print(f"  {'ok  ' if ok else 'FAIL'} {label}" + (f": {detail}" if detail else ""))
+def expect(check: Check, label: str, ok: bool, detail: object = "") -> bool:
+    text = label + (f" ({detail})" if detail != "" else "")
+    (check.passed if ok else check.failed).append(text)
+    print(f"  {'ok  ' if ok else 'FAIL'} {text}")
     return ok
+
+
+def note(check: Check, text: str) -> None:
+    check.notes.append(text)
+    print(f"  note {text}")
 
 
 def person(text: str) -> None:
     print(f"\n>>> {text}")
-    input(">>> Press Enter when done (Ctrl-C to stop). ")
+    input(">>> Press Enter to start (Ctrl-C to stop). ")
 
 
 # ------------------------------------------------------------------------------- checks
 
 
-def check_release(run: Run, check: Check, version: str) -> None:
-    if not version:
-        check.skipped = "no --version given (running the latest release)"
-        return
+def latest_version() -> str:
     try:
         with urllib.request.urlopen(
-            f"https://pypi.org/pypi/{DIST}/{version}/json"
+            f"https://pypi.org/pypi/{DIST}/json", timeout=30
         ) as reply:
-            info = json.load(reply)
-        expect(check, f"PyPI has {DIST} {version}", info["info"]["version"] == version)
+            return str(json.load(reply)["info"]["version"])
+    except Exception as error:  # noqa: BLE001 - reported by the caller
+        raise Failure(f"cannot read PyPI ({type(error).__name__})") from None
+
+
+def check_release(run: Run, check: Check, version: str) -> None:
+    try:
+        url = f"https://pypi.org/pypi/{DIST}/{version}/json"
+        with urllib.request.urlopen(url, timeout=30) as reply:
+            found = json.load(reply)["info"]["version"]
+        expect(check, f"PyPI has {DIST} {version}", found == version)
     except Exception as error:  # noqa: BLE001 - reported, not raised
         expect(check, f"PyPI has {DIST} {version}", False, type(error).__name__)
     done = run.call("--version")
     expect(
         check,
-        "uvx runs it",
-        done.returncode == 0 and version in done.stdout,
-        _first(done.stdout),
+        "uvx runs it and reports that version",
+        done.code == 0 and version in done.stdout,
+        done,
     )
 
 
 def check_token(run: Run, check: Check) -> None:
     person(
-        "Next, the CLI asks for your Atlassian email and an API token (from"
-        " https://id.atlassian.com/manage-profile/security/api-tokens). Type them at its prompts."
+        "The CLI asks for your Atlassian email and an API token (from"
+        " https://id.atlassian.com/manage-profile/security/api-tokens). Type them at its"
+        " prompts. --save-secret keeps the token in your keyring for this run's profile,"
+        " so the checks that follow can use it without asking; it is removed at the end."
     )
-    done = run.call(
-        "auth", "login", "--scheme", "basic", profile=TOKEN, interactive=True
+    code = run.interactive(
+        "auth", "login", "--scheme", "basic", "--save-secret", profile=TOKEN
     )
-    if not expect(check, "auth login --scheme basic", done.returncode == 0):
+    if not expect(
+        check, "auth login --scheme basic --save-secret", code == 0, f"exit {code}"
+    ):
         return
-    expect(check, "doctor exits 0", run.call("doctor", profile=TOKEN).returncode == 0)
+    run.logged_in.add(TOKEN)
+    done = run.call("doctor", profile=TOKEN)
+    expect(check, "doctor exits 0", done.code == 0, done)
     me = run.json("myself", "get-current-user", profile=TOKEN)
-    expect(check, "read: myself", bool(isinstance(me, dict) and me.get("accountId")))
-    create_issue(run, check, TOKEN, "write: create issue")
+    expect(check, "read: myself", bool(pick(me, "accountId", "account_id")))
+    create_issues(run, check, TOKEN)
+    expect(check, "write: create issues", len(run.issues) == 2, len(run.issues))
 
 
 def check_window(run: Run, check: Check) -> None:
     person(
-        "Next, a browser window opens. The CLI fills in your email; type your password and"
+        "A browser window opens. The CLI fills in your email; type your password and"
         " approve any second factor in the window. It closes by itself once you are in."
     )
-    done = run.call(
-        "auth", "login", "--scheme", "session", profile=SESSION, interactive=True
-    )
-    if not expect(check, "auth login --scheme session (window)", done.returncode == 0):
+    code = run.interactive("auth", "login", "--scheme", "session", profile=SESSION)
+    if not expect(
+        check, "auth login --scheme session (window)", code == 0, f"exit {code}"
+    ):
         return
-    expect(check, "doctor exits 0", run.call("doctor", profile=SESSION).returncode == 0)
+    run.logged_in.add(SESSION)
+    done = run.call("doctor", profile=SESSION)
+    expect(check, "doctor exits 0", done.code == 0, done)
     me = run.json("myself", "get-current-user", profile=SESSION)
-    expect(
-        check,
-        "read with the session",
-        bool(isinstance(me, dict) and me.get("accountId")),
-    )
+    expect(check, "read with the session", bool(pick(me, "accountId", "account_id")))
 
 
 def check_renewal(run: Run, check: Check) -> None:
-    status = run.call("auth", "status", "--output", "json", profile=SESSION)
-    expect(check, "auth status", status.returncode == 0)
-    # no terminal input: a password prompt would fail, so success proves none was needed
-    done = run.call("auth", "renew", profile=SESSION, stdin="")
-    trace = done.stdout + done.stderr
+    # no terminal input: a password prompt would fail, so success means none was needed
+    renewed = run.json("auth", "renew", profile=SESSION)
+    outcome = str(pick(renewed, "renewal") or "")
     expect(
         check,
         "auth renew without a window or input",
-        done.returncode == 0,
-        _first(trace),
+        outcome in {"renewed", "unchanged"},
+        outcome,
     )
-    expect(check, "no password typed", "typed the password" not in trace)
-    me = run.call("myself", "get-current-user", profile=SESSION)
-    expect(check, "read after renewal", me.returncode == 0)
-
-
-def create_issue(run: Run, check: Check, profile: str, label: str) -> None:
-    if run.issue:
-        return
-    fields = {
-        "project": {"key": run.project},
-        "issuetype": {"name": "Task"},
-        "summary": f"codapact-jira live verify {time.strftime('%Y-%m-%d %H:%M')}",
-    }
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".md", delete=False, encoding="utf-8"
-    ) as md:
-        md.write(MARKDOWN)
-    try:
-        made = run.json(
-            "issues",
-            "create",
-            "--fields",
-            json.dumps(fields),
-            "--markdown",
-            f"@{md.name}",
-            profile=profile,
+    if outcome == "unchanged":
+        note(
+            check,
+            "the site session was still live, so this shows reuse, not a renewal: run "
+            "--only 2 --keep-profiles again after it expires",
         )
-    finally:
-        Path(md.name).unlink(missing_ok=True)
-    run.issue = str(made.get("key") or "") if isinstance(made, dict) else ""
-    expect(check, label, bool(run.issue), run.issue)
+    status = json.dumps(run.json("auth", "status", profile=SESSION))
+    expect(
+        check,
+        "no saved password (the person types it)",
+        "no window needed" not in status,
+    )
+    done = run.call("myself", "get-current-user", profile=SESSION)
+    expect(check, "read after renewal", done.code == 0, done)
+
+
+def create_issues(run: Run, check: Check, profile: str) -> None:
+    """Two issues: the first gets the rich Markdown, both make JQL paging possible."""
+    with tempfile.TemporaryDirectory(prefix="live-verify-") as scratch:
+        md = Path(scratch) / "description.md"
+        md.write_text(MARKDOWN, encoding="utf-8")
+        while len(run.issues) < 2:
+            fields = {
+                "project": {"key": run.project},
+                "issuetype": {"name": "Task"},
+                "summary": f"codapact-jira live verify {time.strftime('%Y-%m-%d %H:%M')}",
+            }
+            made = run.json(
+                "issues",
+                "create",
+                "--fields",
+                json.dumps(fields),
+                "--markdown",
+                f"@{md}",
+                profile=profile,
+            )
+            key = str(pick(made, "key") or "")
+            if not key:
+                raise Failure("issues create returned no key")
+            run.issues.append(key)
+    note(check, f"created {', '.join(run.issues)}")
+
+
+def compare_adf(run: Run, stored: Any) -> dict[str, Any]:
+    """Run COMPARE with the release's own dependencies (its adflux), not this machine's."""
+    command = [
+        "uv",
+        "run",
+        "--no-project",
+        "--quiet",
+        "--with",
+        run.spec,
+        "python",
+        "-c",
+        COMPARE,
+    ]
+    try:
+        done = subprocess.run(
+            command,
+            input=json.dumps([MARKDOWN, stored]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=run.env(),
+            check=False,
+            timeout=TIMEOUT,
+        )
+        return (
+            json.loads(done.stdout.strip().splitlines()[-1])
+            if done.returncode == 0
+            else {}
+        )
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        return {}
 
 
 def check_markdown(run: Run, check: Check, profile: str) -> None:
-    create_issue(run, check, profile, "create an issue from Markdown")
-    if not run.issue:
+    # the reference environment first, so a missing one creates nothing in Jira
+    probe = compare_adf(run, None)
+    if not expect(
+        check,
+        "the release's adflux is available",
+        "version" in probe,
+        probe.get("version", ""),
+    ):
         return
-    import adflux  # the repo's own adflux, the one the CLI ships with
-
+    if not run.issues:
+        create_issues(run, check, profile)
+    issue = run.issues[0]
     stored = run.json(
         "issues",
         "get",
         "--issue-id-or-key",
-        run.issue,
+        issue,
         "--doc-format",
         "adf",
         "--query",
         "fields.description",
         profile=profile,
     )
-    wanted = adflux.to_adf(MARKDOWN, "jira")
-    same = adflux.canonical(stored) == adflux.canonical(wanted)
-    expect(check, "Jira stored exactly the ADF adflux wrote", same)
+    expect(
+        check,
+        "Jira stored exactly the ADF adflux wrote",
+        bool(compare_adf(run, stored).get("same")),
+    )
     back = run.call(
         "issues",
         "get",
         "--issue-id-or-key",
-        run.issue,
+        issue,
         "--query",
         "fields.description",
         "--output",
         "raw",
         profile=profile,
     )
-    text = back.stdout
     for piece in ("> [!NOTE]", ":status[DONE]", "```python", "- [x]", ":check_mark:"):
-        expect(check, f"Markdown back keeps {piece}", piece in text)
+        expect(
+            check,
+            f"Markdown back keeps {piece}",
+            back.code == 0 and piece in back.stdout,
+        )
 
 
 def check_smoke(run: Run, check: Check, profile: str) -> None:
-    create_issue(run, check, profile, "create an issue")
-    if not run.issue:
-        return
-    jql = f"project = {run.project} ORDER BY created DESC"
-    first = run.json(
+    if len(run.issues) < 2:
+        create_issues(run, check, profile)
+    issue = run.issues[0]
+    jql = f"key in ({', '.join(run.issues)}) ORDER BY key"
+    page = [
         "issue-search",
         "search-issues",
         "--jql",
@@ -305,90 +442,75 @@ def check_smoke(run: Run, check: Check, profile: str) -> None:
         "1",
         "--fields",
         "key",
-        profile=profile,
-    )
-    token = first.get("nextPageToken") if isinstance(first, dict) else None
-    if expect(check, "JQL page 1 has a next-page token", bool(token)):
-        second = run.json(
-            "issue-search",
-            "search-issues",
-            "--jql",
-            jql,
-            "--max-results",
-            "1",
-            "--fields",
-            "key",
-            "--next-page-token",
-            str(token),
-            profile=profile,
-        )
+    ]
+    first = run.json(*page, profile=profile)
+    token = pick(first, "nextPageToken", "next_page_token")
+    if expect(check, "JQL page 1 of 2 has a next-page token", bool(token)):
+        second = run.json(*page, "--next-page-token", str(token), profile=profile)
         keys = [
-            i.get("key")
-            for i in (first.get("issues") or []) + (second.get("issues") or [])
+            pick(i, "key")
+            for i in (pick(first, "issues") or []) + (pick(second, "issues") or [])
         ]
         expect(
             check,
-            "JQL page 2 is a different issue",
-            len(set(keys)) == 2,
-            ", ".join(map(str, keys)),
+            "JQL page 2 is the other issue",
+            sorted(map(str, keys)) == sorted(run.issues),
         )
     moves = run.json(
-        "issues", "list-transitions", "--issue-id-or-key", run.issue, profile=profile
+        "issues", "list-transitions", "--issue-id-or-key", issue, profile=profile
     )
-    options = moves.get("transitions") or [] if isinstance(moves, dict) else []
-    if expect(check, "list transitions", bool(options), str(len(options))):
-        go = {"id": str(options[0]["id"])}
+    options = pick(moves, "transitions") or []
+    if expect(check, "list transitions", bool(options), len(options)):
+        go = json.dumps({"id": str(pick(options[0], "id"))})
         done = run.call(
             "issues",
             "do-transition",
             "--issue-id-or-key",
-            run.issue,
+            issue,
             "--transition",
-            json.dumps(go),
+            go,
             profile=profile,
         )
-        expect(check, "do a transition", done.returncode == 0, _first(done.stderr))
+        expect(check, "do a transition", done.code == 0, done)
     done = run.call(
         "issue-worklogs",
         "add-worklog",
         "--issue-id-or-key",
-        run.issue,
+        issue,
         "--time-spent-seconds",
         "60",
         profile=profile,
     )
-    expect(check, "add a worklog", done.returncode == 0, _first(done.stderr))
+    expect(check, "add a worklog", done.code == 0, done)
     done = run.call(
         "issue-comments",
         "add-comment",
         "--issue-id-or-key",
-        run.issue,
+        issue,
         "--markdown",
         "Comment :tick:",
         profile=profile,
     )
-    expect(check, "add a Markdown comment", done.returncode == 0, _first(done.stderr))
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".txt", delete=False, encoding="utf-8"
-    ) as f:
-        f.write("attached by live_verify\n")
-    try:
+    expect(check, "add a Markdown comment", done.code == 0, done)
+    with tempfile.TemporaryDirectory(prefix="live-verify-") as scratch:
+        attachment = Path(scratch) / "live-verify.txt"
+        attachment.write_text("attached by live_verify\n", encoding="utf-8")
         done = run.call(
             "issue-attachments",
             "add-attachment",
             "--issue-id-or-key",
-            run.issue,
+            issue,
             "--body",
-            f"@{f.name}",
+            f"@{attachment}",
             profile=profile,
         )
-    finally:
-        Path(f.name).unlink(missing_ok=True)
-    expect(check, "add an attachment", done.returncode == 0, _first(done.stderr))
+    expect(check, "add an attachment", done.code == 0, done)
     missing = run.call(
         "issues", "get", "--issue-id-or-key", f"{run.project}-99999999", profile=profile
     )
-    expect(check, "404 exits 1", missing.returncode == 1, f"exit {missing.returncode}")
+    expect(
+        check, "HTTP 404 exits 1", missing.code == 1 and missing.status == 404, missing
+    )
     bad = run.call(
         "myself",
         "get-current-user",
@@ -397,12 +519,7 @@ def check_smoke(run: Run, check: Check, profile: str) -> None:
             "JIRA_BASIC_PASSWORD": "invalid",
         },
     )
-    expect(
-        check,
-        "rejected credentials exit 3",
-        bad.returncode == 3,
-        f"exit {bad.returncode}",
-    )
+    expect(check, "HTTP 401 exits 3", bad.code == 3 and bad.status == 401, bad)
 
 
 def check_skill(run: Run, check: Check) -> None:
@@ -412,10 +529,11 @@ def check_skill(run: Run, check: Check) -> None:
         expect(
             check,
             "skill install writes SKILL.md",
-            done.returncode == 0 and skill.is_file(),
+            done.code == 0 and skill.is_file(),
+            done,
         )
         again = run.call("skill", "install", "--dir", scratch)
-        expect(check, "a second install refreshes it", again.returncode == 0)
+        expect(check, "a second install refreshes it", again.code == 0, again)
     brief = run.call("describe", "--brief")
     try:
         keys = set(json.loads(brief.stdout))
@@ -426,23 +544,45 @@ def check_skill(run: Run, check: Check) -> None:
         "describe --brief has start, auth, exit_codes",
         {"start", "auth", "exit_codes"} <= keys,
     )
-    expect(check, "doctor exits 0", run.call("doctor", profile=TOKEN).returncode == 0)
+    profile = TOKEN if TOKEN in run.logged_in else ""
+    done = run.call("doctor", profile=profile)
+    expect(
+        check, f"doctor exits 0 ({profile or 'default profile'})", done.code == 0, done
+    )
 
 
-def cleanup(run: Run, keep: bool) -> None:
-    for profile in (TOKEN, SESSION):
-        if run.issue:
-            gone = run.call(
-                "issues", "delete", "--issue-id-or-key", run.issue, profile=profile
-            )
-            if gone.returncode == 0:
-                print(f"  deleted {run.issue}")
-                run.issue = ""
-    if run.issue:
-        print(f"  could not delete {run.issue}: delete it by hand")
+def cleanup(run: Run, keep: bool) -> Check:
+    check = Check(0, "Cleanup")
+    profiles = [p for p in (TOKEN, SESSION) if p in run.logged_in]
+    for issue in list(run.issues):
+        for profile in profiles or [""]:
+            try:
+                done = run.call(
+                    "issues",
+                    "delete",
+                    "--issue-id-or-key",
+                    issue,
+                    "--yes",
+                    profile=profile,
+                )
+            except Failure:
+                continue
+            if done.code == 0:
+                expect(check, f"deleted {issue}", True)
+                run.issues.remove(issue)
+                break
+    for issue in run.issues:
+        expect(check, f"delete {issue} (delete it by hand)", False)
     if not keep:
-        for profile in (TOKEN, SESSION):
-            run.call("auth", "logout", profile=profile)
+        for profile in profiles:
+            try:
+                done = run.call("auth", "logout", profile=profile)
+                expect(check, f"logged out of {profile}", done.code == 0, done)
+            except Failure as problem:
+                expect(check, f"log out of {profile}", False, str(problem))
+    if not check.passed and not check.failed:
+        check.skipped = "nothing to clean up"
+    return check
 
 
 # ---------------------------------------------------------------------------------- main
@@ -451,44 +591,64 @@ def cleanup(run: Run, keep: bool) -> None:
 def report(run: Run, version: str) -> Path:
     REPORT_DIR.mkdir(exist_ok=True)
     path = REPORT_DIR / f"verify-{time.strftime('%Y%m%d-%H%M%S')}.md"
-    lines = [f"# codapact-jira live verification ({version or 'latest'})", ""]
+    checks = list(run.checks.values())
+    lines = [f"# codapact-jira {version} live verification", ""]
+    if run.interrupted:
+        lines += ["**Interrupted:** later checks did not run.", ""]
     lines += ["| # | Check | Outcome |", "| --- | --- | --- |"]
-    for c in run.checks.values():
-        lines.append(f"| {c.number} | {c.title} | {c.outcome} |")
-    for c in run.checks.values():
-        lines += ["", f"## {c.number}. {c.title}: {c.outcome}"]
+    lines += [f"| {c.number or '-'} | {c.title} | {c.outcome} |" for c in checks]
+    for c in checks:
+        lines += ["", f"## {c.number or '-'}. {c.title}: {c.outcome}"]
         if c.skipped:
             lines.append(f"- skipped: {c.skipped}")
         lines += [f"- ok: {p}" for p in c.passed] + [f"- FAIL: {f}" for f in c.failed]
+        lines += [f"- note: {n}" for n in c.notes]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
+def checks_arg(text: str) -> set[int]:
+    try:
+        chosen = {int(n) for n in text.split(",") if n.strip()}
+    except ValueError:
+        raise argparse.ArgumentTypeError("a comma-separated list of 1-7") from None
+    if not chosen or not chosen <= set(CHECKS):
+        raise argparse.ArgumentTypeError("a comma-separated list of 1-7")
+    return chosen
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--site", required=True, help="https://<team>.atlassian.net")
     parser.add_argument(
         "--project", required=True, help="a project key you may write to"
     )
     parser.add_argument(
-        "--version", default="", help="the release to check (default: latest)"
+        "--version", default="", help="the release to check (default: latest on PyPI)"
     )
-    parser.add_argument("--only", default="", help="comma-separated check numbers")
+    parser.add_argument(
+        "--only", type=checks_arg, default=set(CHECKS), help="check numbers, e.g. 1,4,5"
+    )
     parser.add_argument("--keep-profiles", action="store_true")
     args = parser.parse_args(argv)
-    if shutil.which("uvx") is None:
-        print("uvx is not on PATH", file=sys.stderr)
-        return 2
-    spec = f"{DIST}=={args.version}" if args.version else DIST
-    run = Run(["uvx", "--from", spec, DIST], args.site, args.project)
+    for tool in ("uv", "uvx"):
+        if shutil.which(tool) is None:
+            print(f"{tool} is not on PATH", file=sys.stderr)
+            return 2
+    try:
+        version = args.version or latest_version()
+    except Failure as problem:
+        print(problem, file=sys.stderr)
+        return 1
+    spec = f"{DIST}=={version}"
+    run = Run(["uvx", "--from", spec, DIST], spec, args.site, args.project)
     # refresh the cached copy once, as the skill does; later calls reuse it
     subprocess.run(
         ["uvx", "--refresh-package", DIST, "--from", spec, DIST, "--version"],
         check=False,
     )
-    only = {int(n) for n in args.only.split(",") if n.strip()} or set(range(1, 8))
     plan: list[tuple[int, str, Callable[[Check], None]]] = [
-        (7, "Release path", lambda c: check_release(run, c, args.version)),
+        (7, "Release path", lambda c: check_release(run, c, version)),
         (1, "API token", lambda c: check_token(run, c)),
         (3, "Window sign-in on the release build", lambda c: check_window(run, c)),
         (2, "Renewal without a password", lambda c: check_renewal(run, c)),
@@ -498,7 +658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ]
     try:
         for number, title, step in plan:
-            if number not in only:
+            if number not in args.only:
                 continue
             check = run.checks.setdefault(number, Check(number, title))
             print(f"\n[{number}] {title}")
@@ -507,12 +667,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             except Failure as problem:
                 expect(check, "stopped", False, str(problem))
     except KeyboardInterrupt:
+        run.interrupted = True
         print("\nstopped by you")
     finally:
         print("\n[cleanup]")
-        cleanup(run, args.keep_profiles)
-    path = report(run, args.version)
-    print(f"\nreport: {path}")
+        try:
+            run.checks[0] = cleanup(run, args.keep_profiles)
+        except Exception as error:  # noqa: BLE001 - the report must still be written
+            run.checks[0] = Check(
+                0, "Cleanup", failed=[f"cleanup failed ({type(error).__name__})"]
+            )
+        path = report(run, version)
+        print(f"\nreport: {path}")
+    if run.interrupted:
+        return 130
     return 0 if all(c.outcome != "FAIL" for c in run.checks.values()) else 1
 
 

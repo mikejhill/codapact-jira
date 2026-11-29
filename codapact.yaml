@@ -11,6 +11,7 @@ shape:
         search_and_reconsile_issues_using_jql: search_issues
         search_and_reconsile_issues_using_jql_post: search_issues_post
   - group: {by: tag}
+  - headers: {addAttachment: {X-Atlassian-Token: no-check}}   # required for uploads, any auth
   - auth: {schemes: {basic: basic}}       # email + API token (the contract's OAuth needs an app)
   - auth: {schemes: {session: {custom: "Browser sign-in"}}, alternative: true}
 cli:

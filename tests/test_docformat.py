@@ -6,8 +6,9 @@ import argparse
 from types import SimpleNamespace
 
 import pytest
-
+from codapact.runtime.errors import ValidationError
 from codapact_jira import _docformat as docformat
+from codapact_jira.cli import main
 
 DOC = {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "hi", "marks": [{"type": "strong"}]}]}]}
 
@@ -42,7 +43,7 @@ def test_markdown_option_fills_the_right_field(name: str, path: tuple[str, ...])
 
 
 def test_markdown_option_rejects_other_commands() -> None:
-    with pytest.raises(ValueError, match="--markdown"):
+    with pytest.raises(ValidationError, match="--markdown"):
         docformat.MarkdownHook("x").before(op("get_issue"), {})
 
 
@@ -51,7 +52,7 @@ def test_doc_format_adf_turns_conversion_off(monkeypatch: pytest.MonkeyPatch) ->
     assert extension.hooks(argparse.Namespace(doc_format="adf")) == []
     monkeypatch.setenv("JIRA_DOC_FORMAT", "adf")
     assert extension.hooks(argparse.Namespace()) == []
-    with pytest.raises(ValueError, match="needs --doc-format markdown"):
+    with pytest.raises(ValidationError, match="needs --doc-format markdown"):
         extension.hooks(argparse.Namespace(markdown="x"))
     monkeypatch.delenv("JIRA_DOC_FORMAT")
     assert len(extension.hooks(argparse.Namespace())) == 1
@@ -60,3 +61,47 @@ def test_doc_format_adf_turns_conversion_off(monkeypatch: pytest.MonkeyPatch) ->
 def test_plain_string_descriptions_elsewhere_are_untouched() -> None:
     arguments = {"body": {"description": "**plain**", "name": "scheme"}}
     assert docformat.MarkdownHook().before(op("update_notification_scheme"), arguments) == arguments
+
+
+def test_only_rich_text_paths_change() -> None:
+    body = {
+        "fields": {"description": "**hi**", "customfield_1": {"description": "**plain**"}},
+        "history_metadata": {"description": "**plain**"},
+        "properties": [{"key": "k", "value": {"description": "**plain**"}}],
+        "update": {
+            "description": [{"set": "**hi**"}],
+            "environment": [{"set": DOC}],
+            "comment": [{"add": {"body": "**hi**"}}],
+        },
+    }
+    sent = docformat.MarkdownHook().before(op("edit_issue"), {"body": body})["body"]
+    assert sent["fields"]["description"] == DOC
+    assert sent["fields"]["customfield_1"] == {"description": "**plain**"}
+    assert sent["history_metadata"] == {"description": "**plain**"}
+    assert sent["properties"] == body["properties"]
+    assert sent["update"]["description"] == [{"set": DOC}]
+    assert sent["update"]["environment"] == [{"set": DOC}]  # already ADF: unchanged
+    assert sent["update"]["comment"] == [{"add": {"body": DOC}}]
+
+
+def test_bulk_create_and_issue_links_convert_their_rich_text() -> None:
+    bulk = {"body": {"issue_updates": [{"fields": {"description": "**hi**", "summary": "**s**"}}]}}
+    sent = docformat.MarkdownHook().before(op("create_issues"), bulk)["body"]
+    assert sent["issue_updates"][0]["fields"] == {"description": DOC, "summary": "**s**"}
+    link = {"body": {"comment": {"body": "**hi**"}, "type": {"name": "Blocks"}}}
+    assert docformat.MarkdownHook().before(op("link_issues"), link)["body"]["comment"] == {"body": DOC}
+
+
+def test_markdown_input_errors_are_usage_errors(capsys: pytest.CaptureFixture[str], tmp_path: object) -> None:
+    base = ["--base-url", "https://x.atlassian.net", "--error-format", "json"]
+    for argv in (
+        [*base, "--markdown", "x", "issues", "get", "--issue-id-or-key", "A-1"],
+        [*base, "--markdown", "@/no/such/file.md", "issues", "create", "--fields", "{}"],
+        [*base, "--doc-format", "adf", "--markdown", "x", "issues", "create", "--fields", "{}"],
+    ):
+        try:
+            code = main(argv)
+        except SystemExit as stop:
+            code = stop.code
+        assert code == 2, argv
+        assert '"usage"' in capsys.readouterr().err

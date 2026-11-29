@@ -22741,6 +22741,11 @@
               "location": "body",
               "param": "body",
               "wire_name": "body"
+            },
+            {
+              "location": "header",
+              "param": "x_atlassian_token",
+              "wire_name": "X-Atlassian-Token"
             }
           ],
           "path": "/rest/api/3/issue/{issueIdOrKey}/attachments",
@@ -22806,6 +22811,16 @@
               "scalar": "bytes"
             },
             "kind": "list"
+          }
+        },
+        {
+          "default": "no-check",
+          "docs": "X-Atlassian-Token header",
+          "name": "x_atlassian_token",
+          "required": false,
+          "type": {
+            "kind": "primitive",
+            "scalar": "string"
           }
         }
       ],

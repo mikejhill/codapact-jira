@@ -3,8 +3,10 @@
 Jira stores descriptions, comments and other rich text as Atlassian Document Format
 (ADF). With ``--doc-format markdown`` (the default; ``JIRA_DOC_FORMAT`` sets it too):
 
-* a string given for ``description``, ``environment``, a comment ``body`` or a worklog
-  ``comment`` is converted from Markdown to ADF before it is sent;
+* a string in an issue's rich-text fields (``fields.description``, ``fields.environment``,
+  their ``update`` ``set`` operations, a comment ``add`` body), a comment ``body`` or a
+  worklog ``comment`` is converted from Markdown to ADF before it is sent; other strings
+  (``historyMetadata.description``, property values, summaries) and ADF documents are not;
 * every ADF document in a response is converted to Markdown.
 
 ``--doc-format adf`` sends and returns ADF unchanged. Conversion uses adflux with its Jira
@@ -19,9 +21,9 @@ import os
 from typing import Any
 
 from adflux import to_adf, to_markdown
+from codapact.runtime.errors import ValidationError
 
 PROFILE = "jira"
-FIELDS = frozenset({"description", "environment", "body", "comment"})
 CHOICES = ("markdown", "adf")
 
 
@@ -35,14 +37,18 @@ def is_adf(value: Any) -> bool:
     )
 
 
-def to_wire(value: Any, key: str | None = None) -> Any:
-    """Convert Markdown strings under rich-text keys to ADF, recursively."""
-    if isinstance(value, dict):
-        return {k: to_wire(v, k) for k, v in value.items()}
-    if isinstance(value, list):
-        return [to_wire(v, key) for v in value]
-    if isinstance(value, str) and key in FIELDS:
-        return to_adf(value, PROFILE)
+def to_wire(value: Any, path: tuple[str, ...]) -> Any:
+    """Convert the Markdown string at ``path`` (``*``: each list item) to ADF.
+
+    Only that exact place changes; a value already ADF, or not a string, is left alone.
+    """
+    if not path:
+        return to_adf(value, PROFILE) if isinstance(value, str) else value
+    key, rest = path[0], path[1:]
+    if key == "*":
+        return [to_wire(v, rest) for v in value] if isinstance(value, list) else value
+    if isinstance(value, dict) and key in value:
+        return {**value, key: to_wire(value[key], rest)}
     return value
 
 
@@ -67,7 +73,31 @@ SLOTS: dict[str, tuple[str, ...]] = {
     "add_worklog": ("comment",),
     "update_worklog": ("comment",),
 }
-RICH_TEXT_OPERATIONS = frozenset({*SLOTS, "create_issues", "do_transition", "link_issues"})
+# Where each operation's request body carries ADF (paths below ``body``; ``*`` is each
+# item of a list). ``fields`` and ``update`` are free-form maps keyed by Jira field id.
+ISSUE_PATHS: tuple[tuple[str, ...], ...] = (
+    ("fields", "description"),
+    ("fields", "environment"),
+    ("update", "description", "*", "set"),
+    ("update", "environment", "*", "set"),
+    ("update", "comment", "*", "add", "body"),
+)
+RICH_TEXT: dict[str, tuple[tuple[str, ...], ...]] = {
+    "create_issue": ISSUE_PATHS,
+    "edit_issue": ISSUE_PATHS,
+    "do_transition": ISSUE_PATHS,
+    "create_issues": tuple(("issue_updates", "*", *path) for path in ISSUE_PATHS),
+    "add_comment": (("body",),),
+    "update_comment": (("body",),),
+    "add_worklog": (("comment",),),
+    "update_worklog": (("comment",),),
+    "link_issues": (("comment", "body"),),
+}
+
+
+def usage(message: str) -> ValidationError:
+    """An input error the CLI reports as a usage error (exit 2, structured with JSON)."""
+    return ValidationError("--markdown", message)
 
 
 def _slot(operation: Any) -> tuple[str, ...]:
@@ -75,7 +105,7 @@ def _slot(operation: Any) -> tuple[str, ...]:
     try:
         return SLOTS[str(getattr(operation, "name", ""))]
     except KeyError:
-        raise ValueError("--markdown is for creating or editing issues, comments and worklogs") from None
+        raise usage("is for creating or editing issues, comments and worklogs") from None
 
 
 class MarkdownHook:
@@ -94,9 +124,13 @@ class MarkdownHook:
                 target = target[key]
             target[path[-1]] = self.markdown
             arguments = {**arguments, "body": request}
-        if str(getattr(operation, "name", "")) not in RICH_TEXT_OPERATIONS:
+        paths = RICH_TEXT.get(str(getattr(operation, "name", "")), ())
+        body = arguments.get("body")
+        if not paths or not isinstance(body, dict):
             return arguments
-        return {k: to_wire(v) if isinstance(v, dict | list) else v for k, v in arguments.items()}
+        for path in paths:
+            body = to_wire(body, path)
+        return {**arguments, "body": body}
 
     def after(self, operation: Any, result: Any) -> Any:
         del operation
@@ -130,22 +164,25 @@ class Extension:
     def format(self, args: argparse.Namespace) -> str:
         chosen = getattr(args, "doc_format", None) or os.environ.get(f"{self.prefix}_DOC_FORMAT") or "markdown"
         if chosen not in CHOICES:
-            raise ValueError(f"{self.prefix}_DOC_FORMAT must be markdown or adf")
+            raise ValidationError("--doc-format", f"{self.prefix}_DOC_FORMAT must be markdown or adf")
         return chosen
 
     def hooks(self, args: argparse.Namespace) -> list[Any]:
         markdown = _read(getattr(args, "markdown", None))
         if self.format(args) != "markdown":
             if markdown is not None:
-                raise ValueError("--markdown needs --doc-format markdown")
+                raise usage("needs --doc-format markdown")
             return []
         return [MarkdownHook(markdown)]
 
     def notes(self) -> list[str]:
         return [
-            "Rich text (description, environment, comment body, worklog comment) is Markdown "
-            "in and out; --markdown TEXT|@file|@- sets an issue description, comment or worklog; "
-            "--doc-format adf sends and returns ADF JSON. Dialect: uvx adflux syntax.",
+            (
+                "Rich text (issue description and environment, comment body, worklog comment) "
+                "is Markdown in and out; --markdown TEXT|@file|@- sets an issue description, "
+                "comment or worklog; --doc-format adf sends and returns ADF JSON. "
+                "Dialect: uvx adflux syntax."
+            ),
         ]
 
 
@@ -159,7 +196,10 @@ def _read(value: str | None) -> str | None:
     if value.startswith("@"):
         from pathlib import Path
 
-        return Path(value[1:]).read_text(encoding="utf-8")
+        try:
+            return Path(value[1:]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise usage(f"cannot read {value[1:]}: {getattr(error, 'strerror', None) or error}") from None
     return value
 
 

@@ -613,7 +613,7 @@ def _run_issue_attachments_expand_attachment_for_machines(client: Client, args: 
 
 def _run_issue_attachments_add_attachment(client: Client, args: argparse.Namespace) -> Any:
     RUNTIME.require(args, 'p_issue_id_or_key', 'ISSUE_ID_OR_KEY (or --issue-id-or-key)')
-    kwargs = compact({'issue_id_or_key': getattr(args, 'p_issue_id_or_key', None), 'body': args.p_body})
+    kwargs = compact({'issue_id_or_key': getattr(args, 'p_issue_id_or_key', None), 'body': args.p_body, 'x_atlassian_token': args.p_x_atlassian_token})
     return client.issue_attachments.add_attachment(**kwargs)
 
 
@@ -4357,7 +4357,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('p_issue_id_or_key', metavar='ISSUE_ID_OR_KEY', nargs='?', default=argparse.SUPPRESS, help='The ID or key of the issue that attachments are added to.')
     c.add_argument('--issue-id-or-key', dest='p_issue_id_or_key', default=argparse.SUPPRESS, metavar='ISSUE_ID_OR_KEY', help='same as ISSUE_ID_OR_KEY')
     c.add_argument('--body', dest='p_body', action="append", type=binary_value, metavar='BODY', required=True)
-    c.set_defaults(handler=_run_issue_attachments_add_attachment, flags={'issue_id_or_key': '--issue-id-or-key', 'body': '--body'}, meta={'read_only': False, 'destructive': False, 'paginated': False, 'deprecated': False, 'operation': 'add_attachment'})
+    c.add_argument('--x-atlassian-token', dest='p_x_atlassian_token', metavar='X_ATLASSIAN_TOKEN', help='X-Atlassian-Token header (default: no-check)')
+    c.set_defaults(handler=_run_issue_attachments_add_attachment, flags={'issue_id_or_key': '--issue-id-or-key', 'body': '--body', 'x_atlassian_token': '--x-atlassian-token'}, meta={'read_only': False, 'destructive': False, 'paginated': False, 'deprecated': False, 'operation': 'add_attachment'})
     g_issue_bulk_operations = commands.add_parser('issue-bulk-operations', help='get-bulk-operation-progress, list-available-transitions, list-bulk-editable-fields, … (9 commands)', description="Run 'codapact-jira issue-bulk-operations COMMAND --help' for a command's options and examples.")
     g_issue_bulk_operations_commands = g_issue_bulk_operations.add_subparsers(dest="g_issue_bulk_operations", metavar="COMMAND", required=True)
     c = g_issue_bulk_operations_commands.add_parser('submit-bulk-delete', parents=[common], help='Bulk delete issues', description='Use this API to submit a bulk delete request. You can delete up to 1,000\nissues in a single operation.\n\n**[Permissions](#permissions) required:**\n\n* Global bulk change [permission](https://support.atlassian.com/jira-cloud-\nadministration/docs/manage-global-permissions/). * Delete [issues\npermission](https://support.atlassian.com/jira-cloud-\nadministration/docs/permissions-for-company-managed-projects/#Delete-issues/)\nin all projects that contain the selected issues. * Browse [project\npermission](https://support.atlassian.com/jira-cloud-\nadministration/docs/manage-project-permissions/) in all projects that contain\nthe selected issues. * If [issue-level\nsecurity](https://confluence.atlassian.com/x/J4lKLg) is configured, issue-\nlevel security permission to view the issue.', usage='%(prog)s --selected-issue-ids-or-keys SELECTED_ISSUE_IDS_OR_KEYS [options]', epilog=RUNTIME.command_epilog(['codapact-jira issue-bulk-operations submit-bulk-delete --selected-issue-ids-or-keys SELECTED_ISSUE_IDS_OR_KEYS', 'codapact-jira issue-bulk-operations submit-bulk-delete --selected-issue-ids-or-keys SELECTED_ISSUE_IDS_OR_KEYS --dry-run']), formatter_class=RAW)
