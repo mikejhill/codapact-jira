@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1](https://github.com/mikejhill/codapact-jira/compare/v0.1.0...v0.1.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **auth:** ask for an API token, not a password, on basic sign-in ([#7](https://github.com/mikejhill/codapact-jira/issues/7)) ([6383fe7](https://github.com/mikejhill/codapact-jira/commit/6383fe7aa1c466d10731458fb41c311094193ede))
+* **verify:** write only with a profile whose doctor check passed ([#5](https://github.com/mikejhill/codapact-jira/issues/5)) ([1df6506](https://github.com/mikejhill/codapact-jira/commit/1df6506b41a03377747053c2e9960a97c9e214a7))
+
 ## 0.1.0 (2026-11-29)
 
 
