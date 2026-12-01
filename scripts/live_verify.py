@@ -146,6 +146,8 @@ class Run:
     logged_in: set[str] = field(default_factory=set)
     token: str = f"verify-token-{STAMP}"
     session: str = f"verify-session-{STAMP}"
+    saved: set[str] = field(default_factory=set)
+    """Profiles holding a saved secret, usable or not (cleanup logs them out)."""
     owned: set[str] = field(default_factory=set)
     """Profile names this run made up (fresh, so logging out removes nothing older)."""
     interrupted: bool = False
@@ -286,9 +288,20 @@ def check_token(run: Run, check: Check) -> None:
         check, "auth login --scheme basic --save-secret", code == 0, f"exit {code}"
     ):
         return
-    run.logged_in.add(run.token)
+    run.saved.add(
+        run.token
+    )  # a secret is saved: log it out at the end, whatever happens
     done = run.call("doctor", profile=run.token)
-    expect(check, "doctor exits 0", done.code == 0, done)
+    if not expect(check, "doctor exits 0", done.code == 0, done):
+        if done.status == 401:
+            note(
+                check,
+                "HTTP 401: Jira refused the email and token. Use an API token (not your"
+                ' password) made with "Create API token" (a token with scopes works only'
+                " through api.atlassian.com, not the site URL).",
+            )
+        return  # later checks must not write as this profile: Jira treats it as anonymous
+    run.logged_in.add(run.token)
     me = run.json("myself", "get-current-user", profile=run.token)
     expect(check, "read: myself", bool(pick(me, "accountId", "account_id")))
     create_issues(run, check, run.token)
@@ -305,6 +318,7 @@ def check_window(run: Run, check: Check) -> None:
         check, "auth login --scheme session (window)", code == 0, f"exit {code}"
     ):
         return
+    run.saved.add(run.session)
     run.logged_in.add(run.session)
     done = run.call("doctor", profile=run.session)
     expect(check, "doctor exits 0", done.code == 0, done)
@@ -608,7 +622,7 @@ def cleanup(run: Run, keep: bool) -> Check:
         ):
             del run.issues[issue]
     profiles = sorted(
-        run.logged_in & run.owned
+        (run.logged_in | run.saved) & run.owned
     )  # never a profile this run did not make
     if not keep:
         for profile in profiles:
