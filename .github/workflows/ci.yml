@@ -75,3 +75,15 @@ jobs:
           [ "$rc" -eq 3 ]
           /tmp/wheel/bin/codapact-jira issues get --issue-id-or-key DEMO-1 --dry-run
           echo "# Hi" | /tmp/wheel/bin/codapact-jira issue-comments add-comment --issue-id-or-key DEMO-1 --markdown @- --dry-run
+  passed:
+    # The one check the branch ruleset requires; it stands for every job above.
+    name: CI passed
+    if: always()
+    needs: [generated, test, package]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do [ "$r" = success ] || { echo "::error::a job ended $r"; exit 1; }; done
