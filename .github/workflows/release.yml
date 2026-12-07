@@ -43,7 +43,7 @@ jobs:
       # Pushes made with GITHUB_TOKEN start no pull_request workflows, and GitHub holds
       # CodeQL for approval on such pull requests. Dispatching is allowed, and the
       # required CodeQL results for the release branch's head come from this run.
-      - name: Start CI and CodeQL for release pull request
+      - name: Start CI and CodeQL for release pull request (fallback without the App)
         # With the App token, the release PR already triggers them itself.
         if: steps.release.outputs.prs_created == 'true'
         env:
