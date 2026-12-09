@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from typing import Any
 
 from adflux import AdfluxError, to_markdown
@@ -228,6 +229,19 @@ def _read(value: str | None) -> str | None:
     return value
 
 
+DEPRECATION = (
+    "warning: codapact-jira is deprecated and no longer maintained. "
+    "Use codapact-atlassian instead: `uvx codapact-atlassian jira ...` "
+    "(saved logins carry over). See https://github.com/mikejhill/codapact-atlassian"
+)
+
+_warned = False
+
+
 def extension(runtime: Any) -> Extension:
     """Factory named in ``cli.extensions``."""
+    global _warned
+    if not _warned:
+        _warned = True
+        print(DEPRECATION, file=sys.stderr)
     return Extension(runtime)

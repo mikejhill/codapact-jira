@@ -77,4 +77,3 @@ readme:
 targets:
   - {name: python, output: gen/python, options: {package: codapact_jira, distribution: codapact-jira, include: {_docformat.py: handlers/docformat.py}}}
   - {name: python-cli, output: gen/python}
-  - {name: python-readme, output: .}
