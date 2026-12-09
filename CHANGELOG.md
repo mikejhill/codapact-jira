@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/mikejhill/codapact-jira/compare/v0.1.1...v0.1.2) (2026-12-09)
+
+
+### Continuous Integration
+
+* **release:** name the dispatch step as the fallback without the release App ([#9](https://github.com/mikejhill/codapact-jira/issues/9)) ([b793b3c](https://github.com/mikejhill/codapact-jira/commit/b793b3c070e9cbc03314bbaa074808b1655210e8))
+
 ## [0.1.1](https://github.com/mikejhill/codapact-jira/compare/v0.1.0...v0.1.1) (2026-12-01)
 
 
