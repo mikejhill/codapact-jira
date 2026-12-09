@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/mikejhill/codapact-jira/compare/v0.1.2...v0.1.3) (2026-12-09)
+
+
+### Bug Fixes
+
+* deprecate in favor of codapact-atlassian ([#14](https://github.com/mikejhill/codapact-jira/issues/14)) ([3b6ecc9](https://github.com/mikejhill/codapact-jira/commit/3b6ecc9da495275dfc24fa790e51e84db73422fe))
+
 ## [0.1.2](https://github.com/mikejhill/codapact-jira/compare/v0.1.1...v0.1.2) (2026-12-09)
 
 
