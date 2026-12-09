@@ -17,6 +17,7 @@ profile (Jira emoji, panels as ``> [!NOTE]`` alerts, ``:status[...]``...); run
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import sys
 from typing import Any
@@ -235,13 +236,14 @@ DEPRECATION = (
     "(saved logins carry over). See https://github.com/mikejhill/codapact-atlassian"
 )
 
-_warned = False
+
+
+@functools.cache
+def _warn_deprecated() -> None:
+    print(DEPRECATION, file=sys.stderr)
 
 
 def extension(runtime: Any) -> Extension:
     """Factory named in ``cli.extensions``."""
-    global _warned
-    if not _warned:
-        _warned = True
-        print(DEPRECATION, file=sys.stderr)
+    _warn_deprecated()
     return Extension(runtime)
